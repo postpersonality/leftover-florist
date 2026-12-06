@@ -1,3 +1,4 @@
+import { formatDeadline } from '../domain/deadline.js';
 import type { PricedProposal, Role, Wish } from '../domain/types.js';
 import { formatRub } from '../domain/types.js';
 import type { StockView } from '../pricing/stock-view.js';
@@ -52,13 +53,21 @@ export function card(p: PricedProposal, view: StockView, index?: number): string
   ].join('\n');
 }
 
-export function wishSummary(w: Wish): string {
+export function wishSummary(w: Wish, budget?: { kind: string; fromRub?: number }): string {
+  const budgetText =
+    budget?.kind === 'max' && budget.fromRub !== undefined
+      ? `до ${formatRub(budget.fromRub * 100)}`
+      : budget?.kind === 'about' && budget.fromRub !== undefined
+        ? `около ${formatRub(budget.fromRub * 100)}`
+        : budget?.kind === 'min' && budget.fromRub !== undefined
+          ? `от ${formatRub(budget.fromRub * 100)} (потолок ${formatRub(w.budgetMaxKop)})`
+          : `до ${formatRub(w.budgetMaxKop)}`;
   const parts = [
     w.occasion && `повод: ${w.occasion}`,
     w.palette && `палитра: ${w.palette}`,
     `размер ${w.size}`,
-    `до ${formatRub(w.budgetMaxKop)}`,
-    w.deadline && `к ${new Date(w.deadline).toLocaleString('ru-RU', { timeZone: 'Europe/Moscow', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}`,
+    budgetText,
+    w.deadline && `к ${formatDeadline(w.deadline)}`,
     w.exclude.length ? `без: ${w.exclude.join(', ')}` : '',
   ].filter(Boolean);
   return parts.join(' · ');
@@ -72,9 +81,7 @@ export function floristTask(code: string, p: PricedProposal, wish: Wish | undefi
       layers.set(key, [...(layers.get(key) ?? []), `${lineText(l.lotId, l.qty, view)} (${l.lotId})`]);
     }
   }
-  const deadline = wish?.deadline
-    ? new Date(wish.deadline).toLocaleString('ru-RU', { timeZone: 'Europe/Moscow', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
-    : 'как можно скорее';
+  const deadline = wish?.deadline ? formatDeadline(wish.deadline) : 'как можно скорее';
   return [
     `🧺 <b>Заказ ${code}</b> · ${esc(p.name)} · к ${deadline}`,
     `<i>${esc(p.idea)}</i>`,

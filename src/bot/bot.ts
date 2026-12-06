@@ -1,10 +1,11 @@
-import { Bot, InlineKeyboard, type Context } from 'grammy';
+import { Bot, InlineKeyboard, InputFile, type Context } from 'grammy';
 import type { DB } from '../db/db.js';
 import type { PricedProposal, Rules } from '../domain/types.js';
 import { formatRub } from '../domain/types.js';
-import { compose, findSubstitutes } from '../composer/composer.js';
-import type { Llm } from '../composer/llm.js';
-import { parseWish } from '../composer/wish.js';
+import { findSubstitutes } from '../composer/composer.js';
+import { composeFromStock } from '../engine/compose.js';
+import { renderBouquetPng, type RenderOptions } from '../engine/render.js';
+import { WishParseError, type WishParser } from '../parse/wish-parser.js';
 import { adjustLot, getLots, getSpecies, reservedMap, stockView } from '../db/stock.js';
 import { Guard, GuardError } from '../guard/guard.js';
 import { McpToolError } from '../mcp/yookassa.js';
@@ -23,16 +24,16 @@ import {
 import type { SyncEvents } from '../orders/sync.js';
 import { sendReceiptStub } from '../receipts/receipts.js';
 import { isOwner, roleOf, type RoleConfig } from '../auth/roles.js';
-import { ageDays } from '../pricing/stock-view.js';
+import { ageDays, type StockView } from '../pricing/stock-view.js';
 import { card, esc, floristTask, lineText, wishSummary } from './format.js';
-import { previewUrl } from './preview.js';
 import { importCsv, type ImportPlan } from './import.js';
 
 export interface AppDeps {
   db: DB;
   rules: Rules;
   guard: Guard;
-  llm?: Llm;
+  /** Разбор пожелания моделью принятия решений; в тестах — тестовый двойник. */
+  wishParser: WishParser;
   roles: RoleConfig;
   previewBaseUrl: string;
 }
@@ -45,22 +46,35 @@ const EXAMPLES = [
 ];
 
 export function createBot(token: string, deps: AppDeps): { bot: Bot; events: SyncEvents } {
-  const { db, rules, guard, llm, roles } = deps;
+  const { db, rules, guard, wishParser, roles } = deps;
   const bot = new Bot(token);
   const pendingImports = new Map<number, ImportPlan>();
   const busy = new Set<number>();
 
   const actor = (ctx: Context) => `tg:${ctx.from?.id ?? '?'}`;
 
-  async function sendProposals(ctx: Context, wishId: number, proposals: PricedProposal[]) {
-    const view = stockView(db);
+  // Карточка уходит фотографией: PNG рисует сервер ровно по строкам предложения
+  async function sendProposals(ctx: Context, wishId: number, proposals: PricedProposal[], view: StockView, scene: RenderOptions) {
+    let sent = 0;
     for (const [i, p] of proposals.entries()) {
       const pid = saveProposal(db, wishId, p);
-      const kb = new InlineKeyboard()
-        .text(`Беру — ${formatRub(p.price.totalKop)}`, `take:${pid}`)
-        .url('Посмотреть в 3D', previewUrl(deps.previewBaseUrl, p, view));
-      await ctx.reply(card(p, view, i + 1), { ...HTML, reply_markup: kb });
+      let png: Buffer;
+      try {
+        png = renderBouquetPng(p.lines, view, rules, scene).png;
+      } catch (e) {
+        // Без картинки карточку не показываем: обещали фото именно этого состава
+        console.error(`[render] proposal ${pid}:`, (e as Error).message);
+        continue;
+      }
+      const kb = new InlineKeyboard().text(`Беру — ${formatRub(p.price.totalKop)}`, `take:${pid}`);
+      await ctx.replyWithPhoto(new InputFile(png, `bouquet-${pid}.png`), {
+        caption: card(p, view, i + 1),
+        ...HTML,
+        reply_markup: kb,
+      });
+      sent += 1;
     }
+    return sent;
   }
 
   async function handleWish(ctx: Context, text: string) {
@@ -69,16 +83,47 @@ export function createBot(token: string, deps: AppDeps): { bot: Bot; events: Syn
     busy.add(chatId);
     try {
       await ctx.replyWithChatAction('typing');
-      const wish = await parseWish(text, rules, llm);
-      const wait = await ctx.reply(`Понял: ${esc(wishSummary(wish))}.\nСобираю из того, что есть сейчас…`, HTML);
-      const res = await compose(wish, stockView(db), rules, llm);
-      const wishId = saveWish(db, chatId, ctx.from!.id, wish);
+      const parseView = stockView(db);
+      let parsed;
+      try {
+        parsed = await wishParser.parse(text, parseView, rules, parseView.now);
+      } catch (e) {
+        // Модель не ответила или ответила не по схеме: честно говорим об этом, эвристики нет
+        const reason = e instanceof WishParseError ? `${e.code}: ${e.message}` : (e as Error).message;
+        console.error(`[parse] ${reason}`);
+        return ctx.reply(
+          'Сейчас не могу разобрать запрос: модель принятия решений недоступна или ответила не по схеме. ' +
+            'Попробуйте ещё раз через минуту — или напишите в мастерскую, мы соберём вручную.',
+        );
+      }
+      const { wish, query } = parsed;
+      const wait = await ctx.reply(`Понял: ${esc(wishSummary(wish, parsed.budget))}.\nСобираю из того, что есть сейчас…`, HTML);
+      const view = stockView(db);
+      const res = composeFromStock(wish, query, view, rules);
+      const wishId = saveWish(db, chatId, ctx.from!.id, {
+        ...wish,
+        includeColors: query.includeColors,
+        requiredSpeciesGroups: query.requiredSpeciesGroups,
+      });
       await ctx.api.deleteMessage(chatId, wait.message_id).catch(() => undefined);
       if (!res.proposals.length) {
-        return ctx.reply('Из сегодняшних остатков под это пожелание букет не собрать. Попробуйте поднять бюджет или выбрать другую палитру.');
+        // Явно названный ноль или сумма ниже минимальной цены — честный отказ, а не «нет остатков»
+        if (wish.budgetMaxKop < rules.pricing.minPrice) {
+          return ctx.reply(
+            `Понял: ${esc(wishSummary(wish, parsed.budget))}.\nС таким бюджетом букет не собрать: минимальная цена букета — ${formatRub(rules.pricing.minPrice)}. Назовите бюджет от ${formatRub(rules.pricing.minPrice)} — соберу из остатков.`,
+            HTML,
+          );
+        }
+        return ctx.reply(
+          `Понял: ${esc(wishSummary(wish, parsed.budget))}.\nИз сегодняшних остатков под это пожелание букет не собрать. Попробуйте поднять бюджет или выбрать другую палитру.`,
+          HTML,
+        );
       }
-      await ctx.reply(`${esc(wishSummary(wish))}\nВот что можно собрать из сегодняшних остатков:`, HTML);
-      await sendProposals(ctx, wishId, res.proposals);
+      await ctx.reply(`${esc(wishSummary(wish, parsed.budget))}\nВот что можно собрать из сегодняшних остатков:`, HTML);
+      const sent = await sendProposals(ctx, wishId, res.proposals, view, { size: wish.size, density: query.density, shape: query.shape });
+      if (!sent) {
+        return ctx.reply('Состав нашёлся, но картинку сейчас не построить. Напишите пожелание ещё раз через минуту.');
+      }
     } finally {
       busy.delete(chatId);
     }

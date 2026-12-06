@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { loadRules, loadStockSeed } from '../src/data/load.js';
-import { makeStockView } from '../src/pricing/stock-view.js';
+import { handoverDaysFor, makeStockView } from '../src/pricing/stock-view.js';
 import { priceProposal } from '../src/pricing/price.js';
 import { validateProposal } from '../src/pricing/validate.js';
+import { floristTask, wishSummary } from '../src/bot/format.js';
 import type { Proposal, Wish } from '../src/domain/types.js';
 
 const now = new Date('2026-12-05T20:00:00+03:00');
@@ -47,12 +48,66 @@ describe('цена по составу', () => {
   });
 });
 
+describe('срок вручения и сообщение покупателю', () => {
+  it('считает дни вручения по календарю Москвы, включая срок без часа', () => {
+    const nowAtMoscowMidnight = new Date('2026-12-05T21:00:00.000Z');
+    expect(handoverDaysFor('2026-12-06T05:30:00.000Z', nowAtMoscowMidnight)).toBe(0);
+    expect(handoverDaysFor('2026-12-07T05:30:00.000Z', nowAtMoscowMidnight)).toBe(1);
+    expect(handoverDaysFor('2026-12-06', nowAtMoscowMidnight)).toBe(0);
+  });
+
+  it('показывает нижний бюджет и его расчётный потолок', () => {
+    const summary = wishSummary({ ...wish, budgetMaxKop: 230000 }, { kind: 'min', fromRub: 1500 }).replace(/\s+/gu, ' ');
+    expect(summary).toContain('от 1 500 ₽ (потолок 2 300 ₽)');
+    expect(summary).not.toContain('до 2 300 ₽');
+  });
+
+  it('показывает названный предел, а не допуск для бюджета «до»', () => {
+    const summary = wishSummary({ ...wish, budgetMaxKop: 175000 }, { kind: 'max', fromRub: 1500 }).replace(/\s+/gu, ' ');
+    expect(summary).toContain('до 1 500 ₽');
+    expect(summary).not.toContain('1 750 ₽');
+  });
+
+  it('показывает срок покупателю и флористу без выдуманного часа', () => {
+    const dayOnlyWish = { ...wish, deadline: '2026-12-06' };
+    const priced = validateProposal(morning, dayOnlyWish, view, rules).priced!;
+    expect(wishSummary(dayOnlyWish)).toContain('к 06.12');
+    expect(wishSummary(dayOnlyWish)).not.toContain('12:00');
+    expect(floristTask('LF-1', priced, dayOnlyWish, view)).toContain('к 06.12');
+    expect(floristTask('LF-1', priced, dayOnlyWish, view)).not.toContain('12:00');
+    const timedProposal = validateProposal(morning, wish, view, rules).priced!;
+    expect(wishSummary(wish)).toContain('08:30');
+    expect(floristTask('LF-1', timedProposal, wish, view)).toContain('08:30');
+  });
+});
+
 describe('правила флориста', () => {
   it('Утро учителя проходит все проверки', () => {
     const r = validateProposal(morning, wish, view, rules);
     expect(r.errors).toEqual([]);
     expect(r.priced?.vaseDays).toBe(4);
     expect(r.priced?.flowers).toBe(5);
+  });
+
+  it('«до 1 500 ₽» допускает проверенный букет за 1 550 ₽', () => {
+    const freshLots = lots.map((lot) => (lot.id === 'L06' ? { ...lot, receivedAt: now.toISOString() } : lot));
+    const freshView = makeStockView(species, freshLots, new Map(), now);
+    const maxWish = { ...wish, occasion: undefined, palette: undefined, deadline: undefined, budgetMaxKop: 175000 };
+    const proposal: Proposal = {
+      name: 'Букет в пределах точности',
+      idea: 'Проверка допуска бюджета',
+      palette: 'по остаткам',
+      lines: [
+        { lotId: 'L03', qty: 1, role: 'focal' },
+        { lotId: 'L06', qty: 2, role: 'focal' },
+        { lotId: 'L13', qty: 2, role: 'secondary' },
+        { lotId: 'L22', qty: 1, role: 'greenery' },
+      ],
+    };
+
+    const result = validateProposal(proposal, maxWish, freshView, rules);
+    expect(result.priced?.price.totalKop).toBe(155000);
+    expect(result.errors).toEqual([]);
   });
 
   it('чётное число цветков отклоняется', () => {
